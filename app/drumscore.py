@@ -10,9 +10,13 @@ r"""动态乐谱生成器 - B站动态乐谱视频 -> 完整乐谱 Word(.docx) +
   --name NAME      输出文件名（默认用视频标题）
   --fps 10         抽帧帧率
   --format FORMAT  输出格式：both（默认，Word+PDF）、docx（仅 Word）、pdf（仅 PDF）
-支持两种动态乐谱视频：
+支持四种动态乐谱视频：
   1) 纵向翻页：整页或大幅谱面向上下滚动/翻页
   2) 底部横向滚谱：上方是演奏画面，底部谱条换行时横向滚动
+  3) 固定谱面面板滚动：画面里嵌一块白底谱面，谱面缓慢向上滚动
+  4) 整页白底谱面（占满画面宽/高）：同一页内向上跳移一行（或几行），
+     到页底后整页换成下一页（无重叠）；按接缝是否有重叠区分「页内上移」
+     与「换页」，分别累积成整页再拼接分页
 版式：每页所有谱面无缝拼成一整张图，自动分页；每页无视页边距、
       在整页范围内等比放大到顶住边界即停并居中（铺满全页）。
 """
@@ -917,6 +921,628 @@ def _layout_strip_pages(strip_long, work, frame_w=1920, log=print):
     return pages
 
 
+# ---------------- 固定谱面面板滚动模式（画面里嵌一块白底谱面，谱面缓慢向上滚动） ----------------
+PANEL_FPS = 30
+
+
+def _find_white_panel(arr, allow_full=False):
+    """在整帧里找「白底黑谱」的矩形面板，返回 (x0, y0, x1, y1) 或 None。
+    面板内有横贯面板的谱线，扫描白度时允许谱线造成的窄缺口；
+    默认排除占满画面的整页白底谱面（allow_full=True 时允许整页）。"""
+    import numpy as np
+    a = np.asarray(arr)
+    if a.ndim == 3:
+        white = a.min(axis=2) > 220
+        dark = a.max(axis=2) < 120
+    else:
+        white = a > 220
+        dark = a < 120
+    h, w = white.shape
+
+    def runs(mask, min_len, gap):
+        res = []
+        s = None
+        last = None
+        for i, v in enumerate(mask):
+            if v:
+                if s is None:
+                    s = i
+                last = i
+            elif s is not None and i - last > gap:
+                if last + 1 - s >= min_len:
+                    res.append((s, last + 1))
+                s = None
+        if s is not None and last is not None and last + 1 - s >= min_len:
+            res.append((s, last + 1))
+        return res
+
+    yruns = runs(white.mean(axis=1) > 0.12, max(10, int(h * 0.06)),
+                 max(4, int(h * 0.008)))
+    xruns = runs(white.mean(axis=0) > 0.12, max(10, int(w * 0.06)),
+                 max(4, int(w * 0.006)))
+    best = None
+    for y0, y1 in yruns:
+        for x0, x1 in xruns:
+            if (x1 - x0) < w * 0.12 or (y1 - y0) < h * 0.06:
+                continue
+            if not allow_full:
+                if (x1 - x0) > w * 0.80 or (y1 - y0) > h * 0.80:
+                    continue
+                if (x1 - x0) * (y1 - y0) / float(w * h) > 0.65:
+                    continue
+            else:
+                if (x1 - x0) < w * 0.50 or (y1 - y0) < h * 0.35:
+                    continue
+            sub = white[y0:y1, x0:x1]
+            if float(sub.mean()) < 0.55:
+                continue
+            subd = dark[y0:y1, x0:x1]
+            if int((subd.mean(axis=1) > 0.5).sum()) < 4:
+                continue
+            area = (x1 - x0) * (y1 - y0)
+            if best is None or area > best[0]:
+                best = (area, x0, y0, x1, y1)
+    if best is None:
+        return None
+    return best[1], best[2], best[3], best[4]
+
+
+def _detect_panel_mode(ffmpeg, video, thumbs, work, fps=10, log=print):
+    """抽几帧整图，寻找稳定出现的「白底黑谱」矩形面板；返回 (x0, y0, x1, y1) 或 None。"""
+    import numpy as np
+    from PIL import Image
+    n = len(thumbs)
+    if n < 8:
+        return None
+    idxs = sorted(set(int(round((0.08 + 0.84 * k / 7.0) * (n - 1))) for k in range(8)))
+    t0 = time.time()
+    probe = extract_selected_frames(ffmpeg, video, idxs,
+                                    os.path.join(work, 'panel_probe'), fps=fps, log=log)
+    rects = []
+    for idx in sorted(probe):
+        arr = np.asarray(Image.open(probe[idx]).convert('RGB'), dtype=np.uint8)
+        r = _find_white_panel(arr)
+        if r is not None:
+            rects.append(r)
+    if len(rects) < max(2, len(idxs) // 2):
+        return None
+    xs0 = sorted(r[0] for r in rects)
+    ys0 = sorted(r[1] for r in rects)
+    xs1 = sorted(r[2] for r in rects)
+    ys1 = sorted(r[3] for r in rects)
+    rect = (xs0[len(xs0) // 2], ys0[len(ys0) // 2],
+            xs1[len(xs1) // 2], ys1[len(ys1) // 2])
+    rw, rh = rect[2] - rect[0], rect[3] - rect[1]
+    close = sum(1 for r in rects
+                if abs(r[0] - rect[0]) <= rw * 0.04 and
+                abs(r[1] - rect[1]) <= rh * 0.04 and
+                abs(r[2] - rect[2]) <= rw * 0.04 and
+                abs(r[3] - rect[3]) <= rh * 0.04)
+    if close < max(2, (len(rects) + 1) // 2):
+        return None
+    log('  识别为「固定谱面面板滚动」模式：面板 x=%d..%d y=%d..%d（%d/%d 个采样帧，%.1fs）'
+        % (rect[0], rect[2], rect[1], rect[3], close, len(idxs), time.time() - t0))
+    return rect
+
+
+# ---------------- 整页白底谱面（页内跳移 / 整页替换）模式 ----------------
+def _detect_fullpage_mode(ffmpeg, video, thumbs, work, fps=10, log=print):
+    """探测占满画面宽/高的整页白底谱面。返回 ((x0, y0, x1, y1), (frame_w, frame_h)) 或 None。"""
+    import numpy as np
+    from PIL import Image
+    n = len(thumbs)
+    if n < 8:
+        return None
+    idxs = sorted(set(int(round((0.08 + 0.84 * k / 7.0) * (n - 1))) for k in range(8)))
+    t0 = time.time()
+    probe = extract_selected_frames(ffmpeg, video, idxs,
+                                    os.path.join(work, 'sheet_probe'), fps=fps, log=log)
+    rects = []
+    fsize = None
+    for idx in sorted(probe):
+        im = Image.open(probe[idx]).convert('RGB')
+        arr = np.asarray(im, dtype=np.uint8)
+        if fsize is None:
+            fsize = (im.size[0], im.size[1])
+        r = _find_white_panel(arr, allow_full=True)
+        if r is not None:
+            rects.append(r)
+    if len(rects) < max(2, (len(idxs) + 1) // 2):
+        return None
+    xs0 = sorted(r[0] for r in rects)
+    ys0 = sorted(r[1] for r in rects)
+    xs1 = sorted(r[2] for r in rects)
+    ys1 = sorted(r[3] for r in rects)
+    rect = (xs0[len(xs0) // 2], ys0[len(ys0) // 2],
+            xs1[len(xs1) // 2], ys1[len(ys1) // 2])
+    rw, rh = rect[2] - rect[0], rect[3] - rect[1]
+    close = sum(1 for r in rects
+                if abs(r[0] - rect[0]) <= rw * 0.04 and
+                abs(r[1] - rect[1]) <= rh * 0.04 and
+                abs(r[2] - rect[2]) <= rw * 0.04 and
+                abs(r[3] - rect[3]) <= rh * 0.04)
+    if close < max(2, (len(rects) + 1) // 2):
+        return None
+    fw, fh = fsize
+    if rw < fw * 0.50 or rh < fh * 0.35:
+        return None
+    log('  识别为「整页白底谱面（页内跳移/换页）」模式：谱面 x=%d..%d y=%d..%d（%d/%d 个采样帧，%.1fs）'
+        % (rect[0], rect[2], rect[1], rect[3], close, len(idxs), time.time() - t0))
+    return rect, fsize
+
+
+def _sheet_clean_frame(path, rect):
+    """读原画 → 压掉播放进度条/高亮条（蓝紫色竖线冲成白色）→ 裁出谱面 → 灰度。"""
+    import numpy as np
+    from PIL import Image
+    x0, y0, x1, y1 = rect
+    rgb = np.asarray(Image.open(path).convert('RGB'), dtype=np.int16)[y0:y1, x0:x1]
+    blue = (rgb[:, :, 2] - rgb[:, :, 0]) > 25
+    rgb = rgb.copy()
+    rgb[blue] = 255
+    g = (299 * rgb[:, :, 0] + 587 * rgb[:, :, 1] + 114 * rgb[:, :, 2]) // 1000
+    return g.astype(np.uint8)
+
+
+def _sheet_state_img(frame_map, idxs, rect):
+    """同一稳定画面取多帧中值：移动的上/下进度条/蓝线被抹掉。"""
+    import numpy as np
+    arr = np.stack([_sheet_clean_frame(frame_map[i], rect) for i in idxs], axis=0)
+    return np.median(arr, axis=0).astype(np.uint8)
+
+
+def _sheet_scroll_shift(a, b, min_overlap=120, topk=12):
+    """判断 b 相对 a 是否只是向上滚动：返回 (dy, dice_best, dice_second_far, scored)。
+    先按行投影找候选 dy（内容上移 dy），再用 2D 墨迹 Dice 核对。
+    dice 分离「页内上移」与「换页（无重叠）」。"""
+    import numpy as np
+    H, W = a.shape
+    ma = a < 150
+    mb = b < 150
+    pa = np.clip(190 - a.astype(np.float32), 0, None).sum(axis=1)
+    pb = np.clip(190 - b.astype(np.float32), 0, None).sum(axis=1)
+    maxd = H - min_overlap
+    if maxd < 20:
+        return 0, 0.0, 1.0, []
+    prof = []
+    for dy in range(1, maxd):
+        prof.append((float(np.abs(pa[dy:] - pb[:H - dy]).mean()), dy))
+    prof.sort()
+    cands = []
+    for e, dy in prof:
+        if all(abs(dy - c[1]) > 6 for c in cands):
+            cands.append((e, dy))
+        if len(cands) >= topk:
+            break
+    scored = []
+    for e, dy in cands:
+        aa = ma[dy:]
+        bb = mb[:H - dy]
+        inter = int(np.count_nonzero(aa & bb))
+        den = int(aa.sum()) + int(bb.sum()) + 1e-6
+        scored.append((2.0 * inter / den, dy))
+    scored.sort(reverse=True)
+    best_dice, best_dy = scored[0]
+    rest = [d for d, y in scored[1:] if abs(y - best_dy) > 8]
+    second = max(rest) if rest else 0.0
+    return best_dy, best_dice, second, scored
+
+
+def _sheet_est_dx(a_over, b_over, rad=12):
+    """重叠区里估 b 相对 a 的水平偏移（b 的特征向右偏 s 像素则返回 s）。"""
+    import numpy as np
+    ma = a_over[::4] < 150
+    mb = b_over[::4] < 150
+    W = ma.shape[1]
+    best = (0.0, 0)
+    for s in range(-rad, rad + 1):
+        if s >= 0:
+            x1 = ma[:, :W - s]
+            x2 = mb[:, s:]
+        else:
+            x1 = ma[:, -s:]
+            x2 = mb[:, :W + s]
+        if x1.size == 0 or x1.shape != x2.shape:
+            continue
+        inter = float(np.count_nonzero(x1 & x2))
+        den = float(x1.sum() + x2.sum()) + 1e-6
+        dice = 2.0 * inter / den
+        if dice > best[0] + 1e-9:
+            best = (dice, s)
+    return best[1]
+
+
+def _fullpage_jump_process(ffmpeg, video, rect, fsize, work, thumbs, fps=10, log=print):
+    """整页白底谱面：检测画面跳变接缝；页内上移（有重叠）累积成整页，
+    换页（无重叠）开新页；按内容裁边后顺序叠放，再交 compute_page_slices 分页。"""
+    import numpy as np
+    from PIL import Image
+    n = len(thumbs)
+    TH, TW = int(thumbs.shape[1]), int(thumbs.shape[2])
+    fw, fh = fsize
+    x0, y0, x1, y1 = rect
+    tx0 = max(0, int(round(x0 * TW / float(fw))))
+    tx1 = min(TW, max(tx0 + 4, int(round(x1 * TW / float(fw)))))
+    ty0 = max(0, int(round(y0 * TH / float(fh))))
+    ty1 = min(TH, max(ty0 + 4, int(round(y1 * TH / float(fh)))))
+    crop = thumbs[:, ty0:ty1, tx0:tx1].astype(np.int16)
+    if crop.shape[1] < 8 or crop.shape[2] < 8:
+        return None
+    diffs = np.abs(crop[1:] - crop[:-1]).mean(axis=(1, 2)) if len(crop) > 1 else np.array([])
+    if len(diffs) == 0:
+        return None
+    med = float(np.median(diffs))
+    thr = max(2.0, med * 8.0)
+    changed = [i + 1 for i in range(len(diffs)) if diffs[i] > thr]
+    if not changed:
+        return None
+    groups = []
+    for i in changed:
+        if groups and i - groups[-1][1] <= 2:
+            groups[-1][1] = i
+        else:
+            groups.append([i, i])
+
+    def valid_thumb(s, e):
+        i = (s + e) // 2
+        g = thumbs[i][ty0:ty1, tx0:tx1]
+        whitish = float((g > 170).mean())
+        dark = float((g < 90).mean())
+        return whitish > 0.25 and dark > 0.005
+
+    intervals = []
+    prev_post = 0
+    for g0, g1 in groups:
+        pre = g0 - 1
+        post = g1
+        intervals.append((prev_post, max(prev_post, pre)))
+        prev_post = post
+    intervals.append((prev_post, n - 1))
+    states = [(s, e) for s, e in intervals if (e - s) >= 2 and valid_thumb(s, e)]
+    if len(states) < 2:
+        return None
+
+    need = set()
+    for s, e in states:
+        need.update(state_sample_indices(s, e))
+        need.add(s)
+        need.add(e)
+    log('  整页谱面：%d 个稳定画面，逐帧取原画核对接缝…' % len(states))
+    fm = extract_selected_frames(ffmpeg, video, need,
+                                 os.path.join(work, 'sheet_full'), fps=fps, log=log)
+    states_img = []
+    for s, e in states:
+        idxs = sorted(set(i for i in state_sample_indices(s, e) if i in fm))
+        if not idxs:
+            idxs = [s if s in fm else min(fm.keys())]
+        states_img.append(_sheet_state_img(fm, idxs, rect))
+    H, W = states_img[0].shape
+
+    shifts = [None]
+    any_scroll = False
+    for k in range(1, len(states)):
+        a, b = states_img[k - 1], states_img[k]
+        dy, dice1, dice2, _sc = _sheet_scroll_shift(a, b)
+        dx = 0
+        if dice1 >= 0.35:
+            dx = _sheet_est_dx(a[dy:], b[:H - dy])
+            if dx:
+                b2 = np.roll(b, -dx, axis=1)
+                if dx > 0:
+                    b2[:, -dx:] = 255
+                else:
+                    b2[:, :-dx] = 255
+                dy, dice1, dice2, _sc = _sheet_scroll_shift(a, b2)
+        is_scroll = (dice1 >= 0.58 and (dice1 - dice2) >= 0.10)
+        if is_scroll:
+            log('  整页谱面：接缝 %d→%d 页内上移 dy=%d dx=%d（重叠 %.2f，次优 %.2f）'
+                % (k, k + 1, dy, dx, dice1, dice2))
+            shifts.append((dy, dx))
+            any_scroll = True
+        else:
+            log('  整页谱面：接缝 %d→%d 换新一页（无重叠，最佳重叠 %.2f，次优 %.2f）'
+                % (k, k + 1, dice1, dice2))
+            shifts.append(None)
+    if not any_scroll:
+        log('  整页谱面画面全是整页替换（无页内上移），改用常规翻页拼接')
+        return None
+
+    pages_arr = []
+    cur = states_img[0].copy()
+    for k in range(1, len(states)):
+        sh = shifts[k]
+        if sh is None:
+            pages_arr.append(cur)
+            cur = states_img[k].copy()
+        else:
+            dy, dx = sh
+            strip = states_img[k][H - dy:].copy()
+            if dx:
+                strip = np.roll(strip, -dx, axis=1)
+                if dx > 0:
+                    strip[:, -dx:] = 255
+                else:
+                    strip[:, :-dx] = 255
+            cur = np.vstack([cur, strip])
+    pages_arr.append(cur)
+
+    # 全局横向墨迹范围，裁掉各页白边；每页按自身墨迹上下裁边（保留 10px 白边）
+    col_any = np.zeros(W, dtype=bool)
+    for p in pages_arr:
+        col_any |= (p < 160).any(axis=0)
+    xs = np.where(col_any)[0]
+    if len(xs) == 0:
+        return None
+    xa = max(0, int(xs[0]) - 10)
+    xb = min(W, int(xs[-1]) + 11)
+    trimmed = []
+    for p in pages_arr:
+        rows_any = (p[:, xa:xb] < 160).any(axis=1)
+        ys = np.where(rows_any)[0]
+        if len(ys) == 0:
+            continue
+        ya = max(0, int(ys[0]) - 10)
+        yb = min(p.shape[0], int(ys[-1]) + 11)
+        trimmed.append(p[ya:yb, xa:xb])
+    if not trimmed:
+        return None
+    gap = 24
+    bg = int(np.median(np.concatenate([t[::4, ::4].ravel() for t in trimmed])))
+    total_h = sum(t.shape[0] for t in trimmed) + gap * (len(trimmed) - 1)
+    out = np.full((total_h, xb - xa), bg, dtype=np.uint8)
+    y = 0
+    for t in trimmed:
+        out[y:y + t.shape[0]] = t
+        y += t.shape[0] + gap
+    log('  整页谱面重建：%d 页，拼成 %dx%d' % (len(trimmed), out.shape[1], out.shape[0]))
+    Image.fromarray(out).save(os.path.join(work, 'sheet_long.png'))
+    ycuts = compute_page_slices(Image.fromarray(out), log=log)
+    pages = []
+    for i in range(len(ycuts) - 1):
+        pp = os.path.join(work, 'page_%02d.png' % (i + 1))
+        Image.fromarray(out[ycuts[i]:ycuts[i + 1]]).save(pp)
+        pages.append(pp)
+    return pages, out.shape
+
+
+def refine_panel_offsets(fr, H, W, s0, s1, off, valid, log=print):
+    """用 2D 匹配核对链式位移估计：每 30 帧一个锚点，对参考帧测绝对位移，
+    修正累计漂移；位移接近面板高度时换用上一个锚点作新参考帧。"""
+    import numpy as np
+    xa2, xb2 = max(2, int(W * 0.02)), min(W - 2, int(W * 0.98))
+
+    def feat2(i):
+        return np.clip(170.0 - np.asarray(fr[i], dtype=np.float32), 0, None)
+
+    def match2d(A, B, guess, rad=1.2):
+        def cost(dy):
+            i = int(np.ceil(dy))
+            hi = H - i - 2
+            if hi < 40:
+                return 1e30
+            ys = np.arange(0, hi, dtype=np.float32)
+            yy = ys + dy
+            i0 = np.floor(yy).astype(np.int32)
+            f = (yy - i0)[:, None]
+            Av = A[i0, xa2:xb2] * (1.0 - f) + A[i0 + 1, xa2:xb2] * f
+            return float(np.abs(Av - B[ys.astype(np.int32), xa2:xb2]).mean())
+        ds = np.arange(guess - rad, guess + rad + 1e-9, 0.02)
+        es = [cost(float(v)) for v in ds]
+        k = int(np.argmin(es))
+        return float(ds[k]), float(es[k])
+
+    anchors = [s0]
+    a = s0 + 30
+    while a < s1:
+        if valid[a]:
+            anchors.append(a)
+        a += 30
+    if anchors[-1] != s1 and valid[s1]:
+        anchors.append(s1)
+    if len(anchors) < 2 or anchors[-1] <= anchors[0]:
+        return 0.0
+
+    abs_off = {anchors[0]: float(off[anchors[0]])}
+    resid = {anchors[0]: 0.0}
+    ref_idx = anchors[0]
+    prev = anchors[0]
+    max_res = 0.0
+    for a in anchors[1:]:
+        if abs_off[prev] - abs_off[ref_idx] > 0.80 * H:
+            ref_idx = prev
+        guess = float(off[a] - off[ref_idx])
+        if H - guess < int(0.10 * H):
+            ref_idx = a
+            abs_off[a] = float(off[a])
+            resid[a] = 0.0
+            prev = a
+            continue
+        d, _err = match2d(feat2(ref_idx), feat2(a), guess, rad=1.5)
+        abs_off[a] = abs_off[ref_idx] + d
+        r = abs_off[a] - float(off[a])
+        resid[a] = r
+        max_res = max(max_res, abs(r))
+        prev = a
+
+    kn = np.array(anchors, dtype=np.float32)
+    rv = np.array([resid.get(a, 0.0) for a in anchors], dtype=np.float32)
+    idx = np.arange(s0, s1 + 1)
+    corr = np.interp(idx.astype(np.float32), kn, rv).astype(np.float32)
+    off[s0:s1 + 1] += corr
+    log('  锚点核对：%d 个锚点，最大残差 %.2f px，校正后总位移 %.2f px'
+        % (len(anchors), max_res, float(off[s1])))
+    return max_res
+
+
+def _panel_scroll_process(ffmpeg, video, rect, work, log=print):
+    """固定白底谱面面板缓慢向上滚动：裁出面板按帧抽灰度、亚像素估计逐帧位移、
+    取最大值拼成纵向长图（同时压掉半透明水印/高亮块），再按空白带自动分页。"""
+    import numpy as np
+    from PIL import Image
+    x0, y0, x1, y1 = rect
+    W, H = x1 - x0, y1 - y0
+    raw = os.path.join(work, 'panel.raw')
+    cmd = [ffmpeg, '-y', '-hide_banner', '-loglevel', 'error', '-i', video,
+           '-vf', 'fps=%s,format=gray,crop=%d:%d:%d:%d' % (PANEL_FPS, W, H, x0, y0),
+           '-f', 'rawvideo', raw]
+    t0 = time.time()
+    p = subprocess.run(cmd, capture_output=True, text=True, **_NO_WINDOW)
+    if p.returncode != 0:
+        raise RuntimeError('面板抽帧失败：' + (p.stderr or '')[-400:])
+    n = os.path.getsize(raw) // (W * H)
+    if n < 4:
+        raise RuntimeError('面板抽到的帧太少（%d）' % n)
+    fr = np.memmap(raw, dtype=np.uint8, mode='r', shape=(n, H, W))
+    log('  面板 %dx%d，按 %d fps 抽帧 %d 帧（%.1fs）'
+        % (W, H, PANEL_FPS, n, time.time() - t0))
+
+    # 1) 有效帧：面板内白色占比足够（排除片头片尾黑屏/logo 画面）
+    wf = np.zeros(n, dtype=np.float32)
+    step = 60
+    for s in range(0, n, step):
+        blk = fr[s:s + step]
+        wf[s:s + len(blk)] = (blk > 200).mean(axis=(1, 2))
+    valid = wf > 0.35
+    ok_idx = np.where(valid)[0]
+    if len(ok_idx) < 4:
+        raise RuntimeError('没有找到有效的谱面帧（面板白色占比过低）')
+    first, last = int(ok_idx[0]), int(ok_idx[-1])
+    log('  面板有效帧 %d..%d（共 %d 帧）' % (first, last, len(ok_idx)))
+
+    # 2) 行投影（墨迹量）：用于快速找到面板内每帧的内容位置
+    xa, xb = max(2, int(W * 0.02)), min(W - 2, int(W * 0.98))
+    P = np.zeros((n, H), dtype=np.float32)
+    for i in range(first, last + 1):
+        P[i] = np.clip(170.0 - fr[i][:, xa:xb].astype(np.float32), 0, None).sum(axis=1)
+    max_d = max(3, int(round(H * 0.04)))
+
+    def match_profile(a, b, lo, hi):
+        """b 的第 y 行对应 a 的第 y+d 行；在 [lo, hi] 附近找最佳 d（亚像素）。"""
+        lo = max(0, int(np.floor(lo)))
+        hi = min(H - 40, int(np.ceil(hi)))
+        if hi < lo:
+            hi = lo
+        best = (1e30, lo)
+        for dd in range(lo, hi + 1):
+            ov = H - dd
+            if ov < 40:
+                break
+            e = float(np.abs(a[dd:dd + ov] - b[:ov]).mean())
+            if e < best[0]:
+                best = (e, dd)
+        d0 = best[1]
+        ys = np.arange(0, H - d0 - 3, dtype=np.float32)
+        if len(ys) < 20:
+            return float(d0), best[0]
+        yi = ys.astype(np.int32)
+
+        def cost(dd):
+            yy = ys + dd
+            i0 = np.floor(yy).astype(np.int32)
+            f = yy - i0
+            av = a[i0] * (1.0 - f) + a[i0 + 1] * f
+            return float(np.abs(av - b[yi]).mean())
+
+        ds = np.arange(d0 - 1.0, d0 + 1.001, 0.01)
+        es = [cost(float(v)) for v in ds]
+        k = int(np.argmin(es))
+        return float(ds[k]), float(es[k])
+
+    t1 = time.time()
+    # 相邻帧粗位移（30fps 下每帧不到 1px，用投影匹配足够准）
+    rough = np.zeros(n, dtype=np.float32)
+    for i in range(first, last):
+        if valid[i] and valid[i + 1]:
+            dd, _e = match_profile(P[i], P[i + 1], 0, max_d)
+            rough[i] = dd if dd > 0.12 else 0.0
+    off0 = np.zeros(n, dtype=np.float32)
+    for i in range(first + 1, last + 1):
+        off0[i] = off0[i - 1] + float(rough[i - 1])
+    moving = np.where(rough > 0.12)[0]
+    if len(moving) == 0:
+        log('  面板谱面没有检测到滚动（保持静止画面）')
+        off = np.zeros(n, dtype=np.float32)
+        total = 0.0
+        s0, s1 = first, last
+    else:
+        s0 = int(moving[0])          # 第一个移动过渡的起始帧
+        s1 = int(moving[-1]) + 1     # 最后一个移动过渡的结束帧
+        off = np.zeros(n, dtype=np.float32)
+        # 长间隔链式匹配：每帧对 K 帧之前的帧匹配，避免相邻帧匹配的累计偏差
+        K = 90
+        t2 = time.time()
+        best_valid = (off0[first], first)
+        for j in range(s0 + 1, s1 + 1):
+            if not valid[j]:
+                off[j] = off[j - 1] if j > s0 else 0.0
+                continue
+            rr = j - K
+            if rr < s0:
+                rr = s0
+            if not valid[rr]:
+                rr = s0
+            exp = float(off0[j] - off0[rr])
+            d, _e = match_profile(P[rr], P[j], exp - 15.0, exp + 15.0)
+            off[j] = off[rr] + d
+        for i in range(first, s0 + 1):
+            if i >= first:
+                off[i] = 0.0
+        for i in range(s1 + 1, last + 1):
+            off[i] = off[s1]
+        log('  长间隔位移估计（K=%d 帧） %.1fs：移动帧 %d 个，上移 %.2f px'
+            % (K, time.time() - t2, len(moving), float(off[s1])))
+
+        refine_panel_offsets(fr, H, W, s0, s1, off, valid, log=log)
+        for i in range(s1 + 1, last + 1):
+            off[i] = off[s1]
+        total = float(off[s1])
+        log('  面板滚动：移动帧 %d 个，总上移 %.2f px（%.2f px/帧 @%d fps）'
+            % (len(moving), total, total / max(1, s1 - s0), PANEL_FPS))
+
+    # 4) 取最大值拼长图（运动的水印/高亮只在一帧出现，被干净帧压掉）
+    Hc = int(np.ceil(total)) + H + 2
+    canvas = np.zeros((Hc, W), dtype=np.float32)
+    INK = 165.0
+    for i in range(first, last + 1):
+        if not valid[i]:
+            continue
+        o = float(off[i])
+        r0 = int(np.ceil(o))
+        r1 = min(Hc - 1, int(np.floor(o + H - 1)))
+        if r1 < r0:
+            continue
+        rr = np.arange(r0, r1 + 1)
+        sy = rr.astype(np.float32) - o
+        i0 = np.clip(np.floor(sy).astype(np.int32), 0, H - 2)
+        f = (sy - i0)[:, None]
+        src = np.clip(INK - np.asarray(fr[i], dtype=np.float32), 0, None)
+        vals = src[i0] * (1.0 - f) + src[i0 + 1] * f
+        canvas[rr] = np.maximum(canvas[rr], vals)
+    gray = np.clip(255.0 - canvas * (255.0 / INK), 0, 255)
+    gray = np.clip((gray - 35.0) * (255.0 / 180.0), 0, 255).astype(np.uint8)
+
+    # 5) 裁掉四边空白、按空白带分页
+    inkrows = (gray < 150).sum(axis=1) > 0
+    inkcols = (gray < 150).sum(axis=0) > 0
+    rr = np.where(inkrows)[0]
+    cc = np.where(inkcols)[0]
+    if len(rr) == 0:
+        raise RuntimeError('面板拼接结果为空')
+    M = 10
+    ry0, ry1 = max(0, int(rr[0]) - M), min(Hc, int(rr[-1]) + 1 + M)
+    cx0, cx1 = max(0, int(cc[0]) - M), min(W, int(cc[-1]) + 1 + M)
+    img = Image.fromarray(gray[ry0:ry1, cx0:cx1])
+    img.save(os.path.join(work, 'panel_long.png'))
+    log('  面板拼成长图：%dx%d（总滚动 %.1f px）' % (img.width, img.height, total))
+    ycuts = compute_page_slices(img, log=log)
+    pages = []
+    for i in range(len(ycuts) - 1):
+        pp = os.path.join(work, 'page_%02d.png' % (i + 1))
+        img.crop((0, ycuts[i], img.width, ycuts[i + 1])).save(pp)
+        pages.append(pp)
+    return pages, (img.height, img.width)
+
+
 # ---------------- 每页填满分页（页界落在五线谱间的空白带） ----------------
 def compute_page_slices(img, log=print):
     """把拼接好的长图按“每页填满版心”分成若干页。
@@ -1127,41 +1753,67 @@ def run_pipeline(url=None, video=None, out_dir=DEFAULT_OUT, name=None, fps=10,
             log('  底部横向谱面处理 %.1fs' % (time.time() - t))
         else:
             t = time.time()
-            coarse = detect_jumps(thumbs, log=log)
-            log('  翻页检测 %.1fs' % (time.time() - t))
+            panel_rect = _detect_panel_mode(ffmpeg, video_path, thumbs, work,
+                                            fps=fps, log=log)
+            log('  固定谱面面板探测 %.1fs' % (time.time() - t))
+            if panel_rect is not None:
+                t = time.time()
+                pages, img_shape = _panel_scroll_process(
+                    ffmpeg, video_path, panel_rect, work, log=log)
+                log('  固定面板滚动谱面处理 %.1fs' % (time.time() - t))
+            else:
+                sheet = _detect_fullpage_mode(ffmpeg, video_path, thumbs, work,
+                                              fps=fps, log=log)
+                sheet_res = None
+                if sheet is not None:
+                    t = time.time()
+                    try:
+                        sheet_res = _fullpage_jump_process(
+                            ffmpeg, video_path, sheet[0], sheet[1], work, thumbs,
+                            fps=fps, log=log)
+                    except Exception as e:
+                        log('  整页谱面跳变处理失败：%s' % e)
+                        sheet_res = None
+                    log('  整页谱面跳变处理 %.1fs' % (time.time() - t))
+                if sheet_res is not None:
+                    pages, img_shape = sheet_res
+                else:
+                    t = time.time()
+                    coarse = detect_jumps(thumbs, log=log)
+                    log('  翻页检测 %.1fs' % (time.time() - t))
 
-            n = len(thumbs)
-            needed = set()
-            for k in range(len(coarse) + 1):
-                s = 0 if k == 0 else coarse[k - 1][0]
-                e = coarse[k][2] if k < len(coarse) else n - 1
-                needed.update(state_sample_indices(s, max(s, e)))
-            for i, _, pre, _d in coarse:
-                needed.add(pre)
-                needed.add(i)
-            needed.add(0)
-            t = time.time()
-            full_map = extract_selected_frames(ffmpeg, video_path, needed,
-                                               os.path.join(work, 'full'), fps=fps, log=log)
-            log('  原画帧提取完成 %.1fs' % (time.time() - t))
+                    n = len(thumbs)
+                    needed = set()
+                    for k in range(len(coarse) + 1):
+                        s = 0 if k == 0 else coarse[k - 1][0]
+                        e = coarse[k][2] if k < len(coarse) else n - 1
+                        needed.update(state_sample_indices(s, max(s, e)))
+                    for i, _, pre, _d in coarse:
+                        needed.add(pre)
+                        needed.add(i)
+                    needed.add(0)
+                    t = time.time()
+                    full_map = extract_selected_frames(ffmpeg, video_path, needed,
+                                                       os.path.join(work, 'full'), fps=fps, log=log)
+                    log('  原画帧提取完成 %.1fs' % (time.time() - t))
 
-            t = time.time()
-            jumps = refine_jumps(full_map, coarse, log=log)
-            log('  位移细化 %.1fs' % (time.time() - t))
+                    t = time.time()
+                    jumps = refine_jumps(full_map, coarse, log=log)
+                    log('  位移细化 %.1fs' % (time.time() - t))
 
-            t = time.time()
-            full_png = os.path.join(work, 'full.png')
-            img = stitch(full_map, n, jumps, full_png, log=log)
-            log('  拼接 %.1fs' % (time.time() - t))
-            img_shape = img.shape
+                    t = time.time()
+                    full_png = os.path.join(work, 'full.png')
+                    img = stitch(full_map, n, jumps, full_png, log=log)
+                    log('  拼接 %.1fs' % (time.time() - t))
+                    img_shape = img.shape
 
-            t = time.time()
-            ycuts = compute_page_slices(Image.fromarray(img), log=log)
-            pages = []
-            for i in range(len(ycuts) - 1):
-                pp = os.path.join(work, 'page_%02d.png' % (i + 1))
-                Image.fromarray(img[ycuts[i]:ycuts[i + 1]]).save(pp)
-                pages.append(pp)
+                    t = time.time()
+                    ycuts = compute_page_slices(Image.fromarray(img), log=log)
+                    pages = []
+                    for i in range(len(ycuts) - 1):
+                        pp = os.path.join(work, 'page_%02d.png' % (i + 1))
+                        Image.fromarray(img[ycuts[i]:ycuts[i + 1]]).save(pp)
+                        pages.append(pp)
         fname = safe_name(name or title)
         docx_path = os.path.join(out_dir, fname + '.docx') if 'docx' in fmts else None
         pdf_path = os.path.join(out_dir, fname + '.pdf') if 'pdf' in fmts else None
