@@ -14,7 +14,7 @@ if (-not (Test-Path (Join-Path $FfmpegDir 'ffmpeg.exe'))) {
     throw "ffmpeg.exe not found in $FfmpegDir. Download a Windows ffmpeg build and place ffmpeg.exe (plus any DLLs) there."
 }
 
-$args = @(
+$pyiArgs = @(
     '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed',
     '--name', 'DrumScoreGenerator',
     '--icon', (Join-Path $here 'icon.ico'),
@@ -27,10 +27,10 @@ $args = @(
     '--add-data', "$(Join-Path $here 'app.ico');."
 )
 Get-ChildItem -LiteralPath $FfmpegDir -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object {
-    $args += @('--add-binary', "$($_.FullName);ffmpeg")
+    $pyiArgs += @('--add-binary', "$($_.FullName);ffmpeg")
 }
-$args += (Join-Path $here 'drumscore.py')
+$pyiArgs += (Join-Path $here 'drumscore.py')
 
-& python @args
+& python @pyiArgs
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 Write-Host "Built: $(Join-Path $outRoot 'DrumScoreGenerator.exe')"
