@@ -26,12 +26,11 @@ $args = @(
     '--hidden-import', 'numpy', '--hidden-import', 'PIL',
     '--add-data', "$(Join-Path $here 'app.ico');."
 )
-Get-ChildItem -LiteralPath $FfmpegDir -Include '*.exe', '*.dll' -File | ForEach-Object {
+Get-ChildItem -LiteralPath $FfmpegDir -File | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object {
     $args += @('--add-binary', "$($_.FullName);ffmpeg")
 }
 $args += (Join-Path $here 'drumscore.py')
 
 & python @args
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
-Rename-Item (Join-Path $outRoot 'DrumScoreGenerator.exe') '动态乐谱生成器.exe' -Force
-Write-Host "Built: $(Join-Path $outRoot '动态乐谱生成器.exe')"
+Write-Host "Built: $(Join-Path $outRoot 'DrumScoreGenerator.exe')"

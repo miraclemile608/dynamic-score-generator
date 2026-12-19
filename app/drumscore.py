@@ -17,7 +17,7 @@ r"""动态乐谱生成器 - B站动态乐谱视频 -> 完整乐谱 Word(.docx) +
       在整页范围内等比放大到顶住边界即停并居中（铺满全页）。
 """
 import os, sys, re, json, time, glob, shutil, subprocess, tempfile, threading, queue
-import socket, base64, struct
+import socket, base64, struct, traceback
 import urllib.request, urllib.parse, http.cookiejar
 
 if sys.stdout is None:      # 窗口模式（pythonw / PyInstaller --windowed）下没有控制台
@@ -36,6 +36,17 @@ APP_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
 BILI_PROFILE = os.path.join(APP_DIR, 'bili_profile')
 COOKIE_FILE = os.path.join(APP_DIR, 'bili_cookies.json')
 LOGIN_PORT = 9222
+
+
+def record_error():
+    """把未捕获异常写入本机日志，便于窗口版 exe 排查。"""
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(os.path.join(APP_DIR, 'error.log'), 'a', encoding='utf-8') as f:
+            f.write('\n==== %s ====\n' % time.strftime('%Y-%m-%d %H:%M:%S'))
+            f.write(traceback.format_exc())
+    except Exception:
+        pass
 
 
 def find_browser():
@@ -1374,4 +1385,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:
+        record_error()
+        raise

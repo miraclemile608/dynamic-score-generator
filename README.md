@@ -12,7 +12,7 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/miraclemile608/dynamic-score-generator/releases/latest) 下载 `动态乐谱生成器.exe`（Windows 10/11 64 位，单文件免安装，已内置 ffmpeg 与运行环境）。
+前往 [Releases](https://github.com/miraclemile608/dynamic-score-generator/releases/latest) 下载 `DrumScoreGenerator.exe`（Windows 10/11 64 位，单文件免安装，已内置 ffmpeg 与运行环境；下载后可按需改名为「动态乐谱生成器.exe」）。
 
 项目官网：<https://miraclemile608.github.io/dynamic-score-generator/>
 
@@ -34,7 +34,7 @@
 
 ### 桌面小程序（推荐）
 
-1. 双击 `动态乐谱生成器.exe` 打开窗口；
+1. 双击 `DrumScoreGenerator.exe` 打开窗口；
 2. 粘贴 B 站视频链接 / BV 号，或命令行 / 源码模式支持本地视频文件；
 3. 选择输出目录（默认「桌面 / 动态乐谱输出」），可选择输出格式（Word + PDF / 仅 Word / 仅 PDF）；
 4. 点击「开始生成 Word + PDF」，完成后点「打开输出文件夹」。
@@ -85,7 +85,7 @@ pip install -r requirements.txt
 powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 ```
 
-生成结果位于 `app/dist/动态乐谱生成器.exe`。打包时会把 `ffmpeg_bin` 下的 `ffmpeg.exe` 与 DLL 一并内置到 exe 中。
+生成结果位于 `app/dist/DrumScoreGenerator.exe`。打包时会把 `ffmpeg_bin` 下的 `ffmpeg.exe` 与 DLL 一并内置到 exe 中。
 
 ## 目录结构
 
