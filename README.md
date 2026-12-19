@@ -8,13 +8,11 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-2f6b4f)](#下载)
 [![License](https://img.shields.io/badge/license-MIT-blue)](#协议)
 
-![动态乐谱生成器](docs/assets/og.jpg)
 
 ## 下载
 
 前往 [Releases](https://github.com/miraclemile608/dynamic-score-generator/releases/latest) 下载 `DrumScoreGenerator.exe`（Windows 10/11 64 位，单文件免安装，已内置 ffmpeg 与运行环境；下载后可按需改名为「动态乐谱生成器.exe」）。
 
-项目官网：<https://miraclemile608.github.io/dynamic-score-generator/>
 
 ## 功能特性
 
@@ -28,7 +26,6 @@
 - **B 站登录高清下载**：在程序内点击「登录 B 站（高清）」打开独立浏览器窗口，扫码登录后即可下载 1080P 源视频（未登录仅 480P）。
 - **本地处理**：截帧、拼接、排版全部在本机完成，视频不会上传到任何服务器。
 
-![程序界面](docs/assets/gui.png)
 
 ## 使用方式
 
@@ -68,9 +65,7 @@ python app/drumscore.py --video "D:/video.mp4" --out "D:/乐谱输出" --name "�
 
 ## 生成效果
 
-| 底部横向滚谱（Athletics - III） | 纵向翻页（Smells Like Teen Spirit） | 整页滚动（Blue Bossa） |
-|---|---|---|
-| ![Athletics](docs/assets/athletics_p1.jpg) | ![Smells](docs/assets/smells_p1.jpg) | ![Blue Bossa](docs/assets/bluebossa_p1.jpg) |
+自动识别纵向翻页、整页滚动、底部横向滚谱三类动态乐谱，输出可打印的 Word（.docx）与 PDF。
 
 ## 从源码构建 exe
 
@@ -97,11 +92,6 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 │   ├── requirements.txt   # 依赖
 │   ├── icon.ico / app.ico # 应用图标
 │   └── app.png
-├── docs/                  # 项目官网静态页面（GitHub Pages）
-│   ├── index.html
-│   ├── style.css
-│   ├── app.js
-│   └── assets/
 ├── README.md
 ├── LICENSE
 └── .gitignore
